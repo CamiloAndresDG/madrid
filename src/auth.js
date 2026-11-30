@@ -6,7 +6,11 @@ const SESSION_DAYS = 30;
 const ROLE_CODES = ['coordinador', 'gestor', 'petos', 'balones'];
 const MANAGER_ROLES = ['coordinador', 'gestor'];
 
-const COORDINATOR_EMAIL = (process.env.COORDINATOR_EMAIL || '').trim().toLowerCase();
+// Emails de Coordinación (separados por comas): solo ellos pueden crear cuenta y entran como coordinadores.
+const COORDINATOR_EMAILS = (process.env.COORDINATOR_EMAILS || process.env.COORDINATOR_EMAIL || '')
+  .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+
+const canRegister = (email) => COORDINATOR_EMAILS.includes(String(email || '').trim().toLowerCase());
 
 const nowIso = () => new Date().toISOString();
 
@@ -90,7 +94,7 @@ async function register(input) {
     const row = await c.get(`INSERT INTO players (name, first_name, last_name, phone, email, password_hash)
       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
     [`${data.first_name} ${data.last_name}`, data.first_name, data.last_name, data.phone, data.email, hashPassword(data.password)]);
-    if (COORDINATOR_EMAIL && data.email === COORDINATOR_EMAIL) {
+    if (COORDINATOR_EMAILS.includes(data.email)) {
       await c.run(`INSERT INTO player_roles (player_id, role_code) VALUES ($1, 'coordinador')`, [row.id]);
     }
     return row.id;
@@ -170,7 +174,7 @@ async function deleteSession(token) {
 module.exports = {
   ROLE_CODES, MANAGER_ROLES, SESSION_DAYS,
   hashPassword, verifyPassword, validateRegistration,
-  rolesOf, canManage, setRoles, register, login,
+  rolesOf, canManage, setRoles, canRegister, register, login,
   createSession, sessionPlayer, deleteSession,
   updateProfile, changePassword, deleteAllSessions,
 };

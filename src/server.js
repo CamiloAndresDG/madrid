@@ -8,7 +8,6 @@ const L = require('./logic');
 const A = require('./auth');
 const T = require('./teams');
 const Audit = require('./audit');
-const F = require('./forum');
 const N = require('./notify');
 const W = require('./weather');
 const R = require('./roster');
@@ -26,7 +25,7 @@ const sendIndex = (_req, res) => res.set('Cache-Control', 'no-cache').type('html
 app.get(['/', '/index.html'], sendIndex);
 // Versión desplegada: la web abierta la consulta para saber si hay una nueva
 app.get('/api/version', (_req, res) => res.set('Cache-Control', 'no-store').json({ v: ASSET_V }));
-app.use(express.json({ limit: '25mb' })); // el foro envía fotos (ya reducidas en el navegador)
+app.use(express.json({ limit: '1mb' }));
 // Estáticos: HTML, CSS y JS se revalidan siempre (ETag: si no ha cambiado, respuesta 304 vacía),
 // así cada despliegue se ve al momento. Las imágenes del sitio se cachean un día.
 app.use(express.static(path.join(__dirname, '..', 'public'), {
@@ -63,13 +62,6 @@ const requirePlayer = mw(async (req) => {
   req.roles = req.player.roles;
 });
 
-// Foro: con sesión, siempre; sin sesión, solo si Coordinación lo ha abierto al público
-const requireForumReader = mw(async (req) => {
-  req.player = await A.sessionPlayer(bearer(req));
-  if (req.player) { req.roles = req.player.roles; return; }
-  if (!(await F.isPublic())) throw new HttpError(401, 'Inicia sesión para continuar');
-});
-
 // Jugador con sesión y al menos uno de los roles indicados (el coordinador siempre entra)
 const requireRole = (...allowed) => mw(async (req) => {
   req.player = await A.sessionPlayer(bearer(req));
@@ -79,8 +71,8 @@ const requireRole = (...allowed) => mw(async (req) => {
   if (!ok) throw new HttpError(403, 'Tu cuenta no tiene permiso para esta sección');
 });
 
-// Lectura compartida: jugadores y coordinación (req.admin = puede gestionar)
-const requireAny = requirePlayer;
+// Solo coordinación usa la web: convocatoria, asistencia, resultados, material e incidencias
+const requireCoordinator = requireRole();
 
 async function sessionOr404(id) {
   const s = Number.isInteger(Number(id)) ? await L.getSession(Number(id)) : null;
@@ -240,7 +232,8 @@ app.get('/api/me', requirePlayer, wrap(async (req) => {
     session: null,
     notifications: await N.unread(p.id),
   };
-  if (s) {
+  // La convocatoria y la asistencia son cosa de Coordinación
+  if (s && out.player.is_coordinator) {
     const payload = await listPayload(s, L.newCtx());
     const resp = await db.get('SELECT * FROM responses WHERE session_id = $1 AND player_id = $2', [s.id, p.id]);
     const mine = [...payload.titulares, ...payload.cambios, ...payload.reservas].find((e) => e.player_id === p.id) || null;
@@ -254,7 +247,7 @@ app.post('/api/notifications/read', requirePlayer, wrap(async (req) => {
   return { ok: true };
 }));
 
-app.put('/api/sessions/:id/response', requirePlayer, wrap(async (req) => {
+app.put('/api/sessions/:id/response', requireCoordinator, wrap(async (req) => {
   const p = req.player;
   const s = await sessionOr404(req.params.id);
   if (!s.published_at) throw new HttpError(404, 'Entrenamiento no encontrado');
@@ -316,48 +309,29 @@ async function visibleSessionOr404(req, id) {
   return s;
 }
 
-app.get('/api/sessions/:id/list', requireAny, wrap(async (req) => listPayload(await visibleSessionOr404(req, req.params.id), L.newCtx())));
+app.get('/api/sessions/:id/list', requireCoordinator, wrap(async (req) => listPayload(await visibleSessionOr404(req, req.params.id), L.newCtx())));
 
-app.get('/api/sessions', requireAny, wrap(async (req) => {
+app.get('/api/sessions', requireCoordinator, wrap(async (req) => {
   const all = A.canManage(req.roles);
   const sessions = await db.all(`SELECT * FROM sessions ${all ? '' : 'WHERE published_at IS NOT NULL'} ORDER BY date DESC`);
   return Promise.all(sessions.map(sessionFlags));
 }));
 
-app.get('/api/sessions/:id/results', requireAny, wrap(async (req) => {
+app.get('/api/sessions/:id/results', requireCoordinator, wrap(async (req) => {
   const s = await visibleSessionOr404(req, req.params.id);
   return { session: publicSession(s), ...(await resultsPayload(s.id)) };
 }));
 
-app.get('/api/stats', requireAny, wrap(async (req) => ({
+app.get('/api/stats', requireCoordinator, wrap(async (req) => ({
   min_per_quarter: L.MIN_ATTENDANCE_PER_QUARTER,
   players: (await L.seasonStats()).filter((p) => p.active || A.canManage(req.roles)),
 })));
 
 // Panel de temporada: el del grupo y el del jugador que pregunta
-app.get('/api/dashboard', requirePlayer, wrap(async (req) => L.dashboard(req.player.id)));
+app.get('/api/dashboard', requireCoordinator, wrap(async (req) => L.dashboard(req.player.id)));
 
-// ---------- Foro ----------
-
-app.get('/api/posts', requireForumReader, wrap(async (req) => F.list({
-  category: req.query.category || null, limit: req.query.limit, before: req.query.before || null,
-})));
-
-// ¿Lo puede leer quien no tiene cuenta? (la web lo consulta al cargar, para pintar el menú)
-app.get('/api/forum/access', wrap(async () => ({ public: await F.isPublic() })));
-
-// Fotos: el id es aleatorio y no adivinable, así que se pueden mostrar en <img> sin sesión.
-// No cambian nunca: caché larga.
-app.get('/api/images/:id', wrap(async (req, res) => {
-  if (!/^[a-f0-9]{32}$/.test(req.params.id)) throw new HttpError(404, 'Foto no encontrada');
-  const img = await db.get('SELECT mime, data FROM post_images WHERE id = $1', [req.params.id]);
-  if (!img) throw new HttpError(404, 'Foto no encontrada');
-  res.set({ 'Content-Type': img.mime, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
-  res.send(img.data);
-}));
-
-// Material: quién se lleva cada cosa (lo ve todo el equipo)
-app.get('/api/equipment', requirePlayer, wrap(async () => equipmentHolders()));
+// Material: quién se lleva cada cosa (solo Coordinación)
+app.get('/api/equipment', requireCoordinator, wrap(async () => equipmentHolders()));
 
 app.get('/api/rules', wrap(() => ({ infraction_types: L.INFRACTION_TYPES, attendance_statuses: L.ATTENDANCE_STATUSES })));
 
@@ -370,6 +344,8 @@ const sessionReply = async (playerId) => {
 };
 
 app.post('/api/auth/register', wrap(async (req) => {
+  // Solo las cuentas de Coordinación pueden registrarse
+  if (!A.canRegister(req.body?.email)) throw new HttpError(403, 'El registro está reservado a Coordinación');
   const id = await A.register(req.body || {});
   return sessionReply(id);
 }));
@@ -403,8 +379,8 @@ app.get('/api/roles', wrap(async () => db.all('SELECT code, label, description F
 // Cada cambio queda en audit_log con quién lo hizo y cuándo.
 
 const admin = express.Router();
-// Coordinadores y gestores: convocatorias, asistencia, resultados, material e incidencias
-admin.use(requireRole('gestor'));
+// Solo coordinadores: convocatorias, asistencia, resultados, material e incidencias
+admin.use(requireCoordinator);
 
 const dm = (date) => { const [, m, d] = String(date).split('-'); return `${d}/${m}`; };
 const nameOf = async (runner, id) => (id ? (await runner.get('SELECT name FROM players WHERE id = $1', [id]))?.name || `#${id}` : null);
@@ -958,80 +934,6 @@ admin.post('/equipment/:id/assign', wrap(async (req) => {
     const after = s ? ` tras el entreno del ${dm(s.date)}` : '';
     await Audit.audit(c, req.player, { action: 'equipment.assign', entity: 'equipment', entityId: id, sessionId: s?.id || null,
       summary: people.length ? `asignó a ${listNames(people.map((x) => x.name))} los «${item.name}»${after}` : `marcó los «${item.name}» como guardados en el club${after}` });
-  });
-  return { ok: true };
-}));
-
-// ---------- Foro (solo Coordinación publica) ----------
-
-// Solo coordinadores (requireRole() sin roles = solo coordinación): decide si el foro es público o solo para jugadores
-admin.put('/forum/access', requireRole(), wrap(async (req) => {
-  if (typeof req.body?.public !== 'boolean') throw new HttpError(400, 'Indica si el foro es público o solo para jugadores');
-  const on = req.body.public;
-  if (on === await F.isPublic()) return { ok: true, public: on };
-  await tx(async (c) => {
-    await F.setPublic(c, on);
-    await Audit.audit(c, req.player, { action: 'forum.access', entity: 'forum', summary: on
-      ? 'abrió el foro al público: lo puede leer cualquiera'
-      : 'dejó el foro solo para jugadores con sesión iniciada' });
-  });
-  return { ok: true, public: on };
-}));
-
-admin.post('/posts', requireRole(), wrap(async (req) => {
-  const input = F.cleanPost(req.body || {});
-  const images = F.decodeImages(req.body?.images || []);
-  if (images.length > F.MAX_IMAGES) throw new HttpError(400, `Máximo ${F.MAX_IMAGES} fotos por publicación`);
-  if (input.category === 'fotos' && !images.length) throw new HttpError(400, 'Una publicación de fotos necesita al menos una foto');
-  const id = await tx(async (c) => {
-    const r = await c.get(`INSERT INTO posts (title, body, category, pinned, session_id, author_id, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-    [input.title, input.body, input.category, input.pinned || 0, input.session_id || null, req.player.id, nowIso()]);
-    await F.insertImages(c, r.id, images);
-    await Audit.audit(c, req.player, { action: 'post.create', entity: 'post', entityId: r.id,
-      summary: `publicó en el foro «${input.title}» (${F.CATEGORIES[input.category].toLowerCase()}${images.length ? `, ${images.length} foto${images.length === 1 ? '' : 's'}` : ''})` });
-    return r.id;
-  });
-  return { id };
-}));
-
-admin.patch('/posts/:id', requireRole(), wrap(async (req) => {
-  const id = Number(req.params.id);
-  const post = await db.get('SELECT * FROM posts WHERE id = $1', [id]);
-  if (!post) throw new HttpError(404, 'Publicación no encontrada');
-  const input = F.cleanPost(req.body || {}, { partial: true });
-  const added = F.decodeImages(req.body?.add_images || []);
-  const removeIds = Array.isArray(req.body?.remove_images) ? req.body.remove_images.map(String) : [];
-  const current = (await db.get('SELECT COUNT(*)::int AS n FROM post_images WHERE post_id = $1', [id])).n;
-  if (current - removeIds.length + added.length > F.MAX_IMAGES) throw new HttpError(400, `Máximo ${F.MAX_IMAGES} fotos por publicación`);
-  await tx(async (c) => {
-    const fields = Object.entries(input);
-    for (const [k, v] of fields) await c.run(`UPDATE posts SET ${k} = $1 WHERE id = $2`, [v, id]);
-    if (removeIds.length) await c.run('DELETE FROM post_images WHERE post_id = $1 AND id = ANY($2::text[])', [id, removeIds]);
-    if (added.length) {
-      const maxPos = (await c.get('SELECT COALESCE(MAX(position), -1)::int AS m FROM post_images WHERE post_id = $1', [id])).m;
-      await F.insertImages(c, id, added, maxPos + 1);
-    }
-    await c.run('UPDATE posts SET updated_at = $1 WHERE id = $2', [nowIso(), id]);
-    const what = [
-      fields.some(([k]) => k !== 'pinned') && 'editó',
-      'pinned' in input && input.pinned !== post.pinned && (input.pinned ? 'fijó' : 'desfijó'),
-      added.length && `añadió ${added.length} foto${added.length === 1 ? '' : 's'} a`,
-      removeIds.length && `quitó ${removeIds.length} foto${removeIds.length === 1 ? '' : 's'} de`,
-    ].filter(Boolean);
-    await Audit.audit(c, req.player, { action: 'post.update', entity: 'post', entityId: id,
-      summary: `${what.join(', ') || 'editó'} la publicación «${input.title || post.title}»` });
-  });
-  return { ok: true };
-}));
-
-admin.delete('/posts/:id', requireRole(), wrap(async (req) => {
-  const id = Number(req.params.id);
-  const post = await db.get('SELECT title FROM posts WHERE id = $1', [id]);
-  if (!post) throw new HttpError(404, 'Publicación no encontrada');
-  await tx(async (c) => {
-    await c.run('DELETE FROM posts WHERE id = $1', [id]);
-    await Audit.audit(c, req.player, { action: 'post.delete', entity: 'post', entityId: id, summary: `eliminó la publicación «${post.title}» del foro` });
   });
   return { ok: true };
 }));
