@@ -81,7 +81,7 @@ La clasificación muestra los entrenos del trimestre frente al mínimo de 4 (que
    Usa el *Session pooler*: la conexión directa es solo IPv6 y Render no la alcanza.
 2. **Render**: el servicio está descrito en [render.yaml](render.yaml). En *Environment* añade:
    - `DATABASE_URL` = la cadena de Supabase
-   - `COORDINATOR_EMAIL` = el email con el que se registrará el primer coordinador (recibe el rol automáticamente)
+   - `COORDINATOR_EMAILS` = emails de Coordinación separados por comas. Solo ellos pueden crear cuenta, y reciben el rol de coordinador automáticamente
 3. Regístrate en la web con ese email: tendrás el rol de coordinador y podrás dar roles al resto desde **Coordinación → Jugadores**.
 4. Comparte el enlace de la web: cada persona crea su cuenta en *Crear cuenta*.
 
@@ -105,7 +105,7 @@ npm run demo
 Contra una base de datos real (por ejemplo Supabase):
 
 ```bash
-DATABASE_URL=postgresql://... COORDINATOR_EMAIL=tu@email.com npm start
+DATABASE_URL=postgresql://... COORDINATOR_EMAILS=tu@email.com npm start
 ```
 
 ### Tests

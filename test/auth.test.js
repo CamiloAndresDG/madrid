@@ -80,3 +80,8 @@ test('Mi cuenta: editar datos y cambiar la contraseña', async () => {
   await A.deleteAllSessions(id);
   assert.strictEqual(await A.sessionPlayer(keep), null);
 });
+
+test('solo los emails de Coordinación pueden registrarse', async () => {
+  assert.ok(A.canRegister('COORD@example.com '));
+  assert.ok(!A.canRegister('ana@example.com'));
+});
