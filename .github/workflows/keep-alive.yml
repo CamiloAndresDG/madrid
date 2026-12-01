@@ -1,0 +1,22 @@
+# Mantiene despierta la web en Render (plan gratuito, se duerme tras ~15 min sin visitas).
+# Repositorio público: los ejecutores estándar de GitHub Actions son gratuitos.
+name: Keep alive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # cada 10 minutos (GitHub puede retrasarlo unos minutos)
+  workflow_dispatch:         # también se puede lanzar a mano desde la pestaña Actions
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Pedir la web
+        run: |
+          curl --silent --show-error --fail --max-time 90 \
+            -o /dev/null -w "%{http_code} en %{time_total}s\n" \
+            https://futbol7-gmadrid.onrender.com/api/rules
